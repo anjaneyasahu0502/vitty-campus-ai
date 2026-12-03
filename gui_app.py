@@ -134,6 +134,16 @@ st.set_page_config(page_title="VITTy - VIT Chennai Assistant", page_icon="🤖")
 st.title("🤖 VITTy: Campus AI Assistant")
 st.caption("Official AI Assistant for VIT Chennai | RAG & Maintenance Agent")
 
+with st.container(border=True):
+    st.markdown("**How to use VITTy**")
+    st.markdown("Ask about campus information, or copy one of these examples:")
+    st.code("What dining options are available in the hostel mess?", language="text")
+    st.markdown("For a maintenance ticket, include your block, room number, and issue:")
+    st.code(
+        "Please report a leaking bathroom tap in Block A, Room 210.",
+        language="text",
+    )
+
 try:
     groq_client, embedding_model, collection = get_clients()
 except Exception as error:
