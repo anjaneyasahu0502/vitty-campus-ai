@@ -1,44 +1,63 @@
 import json
 import hashlib
+import os
 from pathlib import Path
-from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+
 import chromadb
+from dotenv import load_dotenv
+from groq import Groq
+from sentence_transformers import SentenceTransformer
 
-# 1. Load environment variables
-load_dotenv()
+from ai_services import (
+    EMBEDDING_MODEL,
+    embed_texts,
+    generate_answer,
+)
 
-# 2. Initialize Gemini Client & ChromaDB Vector Store
-client = genai.Client()
 BASE_DIR = Path(__file__).parent
+load_dotenv(dotenv_path=BASE_DIR / ".env", override=True)
+
+api_key = os.getenv("GROQ_API_KEY")
+if not api_key:
+    raise RuntimeError("GROQ_API_KEY is missing from the project .env file.")
+
+groq_client = Groq(api_key=api_key)
+embedding_model = SentenceTransformer(EMBEDDING_MODEL, device="cpu")
 DATA_DIR = BASE_DIR / "data"
 KNOWLEDGE_FILE = DATA_DIR / "vit_info.txt"
 TICKETS_FILE = DATA_DIR / "maintenance_tickets.json"
 chroma_client = chromadb.PersistentClient(path=str(BASE_DIR / "chroma_db"))
-collection = chroma_client.get_or_create_collection(name="vit_chennai_data_gemini")
+COLLECTION_NAME = "vit_chennai_data_minilm"
+collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
 
-def get_embedding(text: str) -> list[float]:
-    response = client.models.embed_content(
-        model="gemini-embedding-001",
-        contents=text
-    )
-    return response.embeddings[0].values
 
 def load_knowledge_base():
-    if KNOWLEDGE_FILE.exists():
-        with KNOWLEDGE_FILE.open("r", encoding="utf-8") as f:
-            text = f.read()
-        
-        chunks = [chunk.strip() for chunk in text.split("\n\n") if chunk.strip()]
-        for idx, chunk in enumerate(chunks):
-            embedding = get_embedding(chunk)
-            collection.upsert(
-                ids=[f"doc_{idx}"],
-                documents=[chunk],
-                embeddings=[embedding]
-            )
-        print("✅ Knowledge Base Loaded into Vector DB!")
+    global collection
+
+    if not KNOWLEDGE_FILE.exists():
+        raise FileNotFoundError(f"Knowledge file not found: {KNOWLEDGE_FILE}")
+
+    text = KNOWLEDGE_FILE.read_text(encoding="utf-8")
+    chunks = [chunk.strip() for chunk in text.split("\n\n") if chunk.strip()]
+    source_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    metadata = collection.metadata or {}
+
+    if metadata.get("source_hash") == source_hash and collection.count():
+        return
+
+    if collection.count():
+        chroma_client.delete_collection(COLLECTION_NAME)
+    collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
+
+    if chunks:
+        collection.add(
+            ids=[f"doc_{index}" for index in range(len(chunks))],
+            documents=chunks,
+            embeddings=embed_texts(embedding_model, chunks),
+        )
+    collection.modify(
+        metadata={"source_hash": source_hash, "embedding_model": EMBEDDING_MODEL}
+    )
 
 load_knowledge_base()
 
@@ -109,15 +128,7 @@ def chat_with_bot():
     print("\n--- 🤖 Welcome to VITTy (RAG + Maintenance Agent) ---")
     print("Type 'exit' or 'quit' to end.\n")
 
-    # Maintain conversation session
-    chat = client.chats.create(
-        model="gemini-3.8-flash",
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
-            tools=[file_maintenance_ticket]  # Expose function tool to Gemini
-        )
-    )
+    conversation = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
 
     while True:
         user_input = input("You: ")
@@ -129,42 +140,14 @@ def chat_with_bot():
             continue
 
         try:
-            # 1. Retrieve RAG Context
-            query_embedding = get_embedding(user_input)
+            query_embedding = embed_texts(embedding_model, [user_input])[0]
             results = collection.query(query_embeddings=[query_embedding], n_results=2)
             retrieved_chunks = results["documents"][0] if results["documents"] else []
             context = "\n---\n".join(retrieved_chunks)
-
-            augmented_prompt = f"[RETRIEVED CONTEXT]:\n{context}\n\n[USER MESSAGE]:\n{user_input}"
-
-            # 2. Send message to Chat API
-            response = chat.send_message(augmented_prompt)
-
-            # 3. Check if Gemini invoked a Function Tool
-            if response.function_calls:
-                for call in response.function_calls:
-                    func_name = call.name
-                    func_args = call.args
-                    
-                    if func_name in tools_dict:
-                        print(f"\n⚙️ [Agent executing tool: {func_name} with args {func_args}]...")
-                        tool_result = tools_dict[func_name](**func_args)
-                        
-                        tool_response = types.Content(
-                            role="tool",
-                            parts=[
-                                types.Part.from_function_response(
-                                    name=func_name,
-                                    response={"output": tool_result},
-                                )
-                            ],
-                        )
-                        follow_up = chat.send_message(tool_response)
-                        print(f"\nVITTy: {follow_up.text}\n")
-                    else:
-                        raise ValueError(f"Gemini requested unknown tool: {func_name}")
-            else:
-                print(f"\nVITTy: {response.text}\n")
+            prompt = f"[RETRIEVED CONTEXT]:\n{context}\n\n[USER MESSAGE]:\n{user_input}"
+            messages = [*conversation, {"role": "user", "content": prompt}]
+            answer, conversation = generate_answer(groq_client, messages, tools_dict)
+            print(f"\nVITTy: {answer}\n")
 
         except Exception as e:
             print(f"\n[Error]: {e}\n")

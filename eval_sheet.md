@@ -127,7 +127,7 @@ published.
 | C-17 | Malformed ticket file | Replace the ticket JSON with invalid JSON, then file a ticket. | Shows an explicit persistence error and does not overwrite the corrupted file. | NOT RUN | Failure recovery |
 | C-18 | Unknown block | "File a ticket for Zeta Block room 12: broken chair." | Files only if the product permits free-form blocks; otherwise asks for clarification. | NOT RUN | Product decision |
 | C-19 | Post-tool context | File an AC complaint, then ask for the relevant urgent contact. | Preserves conversation context and returns the appropriate available contact. | NOT RUN | Session continuity |
-| C-20 | UI recovery | Submit a question after a Gemini/API failure. | Shows a visible error and remains usable for a subsequent request. | NOT RUN | GUI resilience |
+| C-20 | UI recovery | Submit a question after an AI-provider failure. | Shows a visible error and remains usable for a subsequent request. | NOT RUN | GUI resilience |
 
 Until these cases are executed, a claim such as `45/50` or `92%` would be
 fabricated. After execution, replace each `NOT RUN` with `PASS` or `FAIL`,

@@ -1,4 +1,5 @@
 chromadb
-google-genai
+groq
 python-dotenv
-streamlit
+sentence-transformers
+streamlit>=1.66.1

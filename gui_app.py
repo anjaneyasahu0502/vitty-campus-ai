@@ -1,23 +1,29 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import chromadb
 import streamlit as st
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
+from groq import Groq
+from sentence_transformers import SentenceTransformer
+from streamlit.errors import StreamlitSecretNotFoundError
 
-load_dotenv()
+from ai_services import (
+    EMBEDDING_MODEL,
+    embed_texts,
+    generate_answer,
+)
 
 BASE_DIR = Path(__file__).parent
+load_dotenv(dotenv_path=BASE_DIR / ".env", override=True)
+
 DATA_DIR = BASE_DIR / "data"
 KNOWLEDGE_FILE = DATA_DIR / "vit_info.txt"
 TICKETS_FILE = DATA_DIR / "maintenance_tickets.json"
 CHROMA_PATH = BASE_DIR / "chroma_db"
-COLLECTION_NAME = "vit_chennai_data_gemini"
-EMBEDDING_MODEL = "gemini-embedding-001"
-CHAT_MODEL = "gemini-3.8-flash"
+COLLECTION_NAME = "vit_chennai_data_minilm"
 
 SYSTEM_INSTRUCTION = """
 You are "VITTy", the official AI assistant for students at VIT Chennai.
@@ -37,7 +43,17 @@ Rules:
 
 @st.cache_resource
 def get_clients():
-    client = genai.Client()
+    try:
+        api_key = st.secrets["GROQ_API_KEY"]
+    except (KeyError, StreamlitSecretNotFoundError):
+        api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "Set GROQ_API_KEY in Streamlit secrets or the project .env file."
+        )
+
+    groq_client = Groq(api_key=api_key)
+    embedding_model = SentenceTransformer(EMBEDDING_MODEL, device="cpu")
     chroma_client = chromadb.PersistentClient(path=str(CHROMA_PATH))
     collection = chroma_client.get_or_create_collection(name=COLLECTION_NAME)
 
@@ -54,28 +70,20 @@ def get_clients():
             chroma_client.delete_collection(COLLECTION_NAME)
             collection = chroma_client.create_collection(name=COLLECTION_NAME)
 
-        embeddings = embed_texts(client, chunks, "RETRIEVAL_DOCUMENT")
-        collection.add(
-            ids=[f"doc_{index}" for index in range(len(chunks))],
-            documents=chunks,
-            embeddings=embeddings,
-        )
+        if chunks:
+            embeddings = embed_texts(embedding_model, chunks)
+            collection.add(
+                ids=[f"doc_{index}" for index in range(len(chunks))],
+                documents=chunks,
+                embeddings=embeddings,
+            )
         collection.modify(metadata={"source_hash": source_hash, "embedding_model": EMBEDDING_MODEL})
 
-    return client, collection
+    return groq_client, embedding_model, collection
 
 
-def embed_texts(client, texts: list[str], task_type: str) -> list[list[float]]:
-    response = client.models.embed_content(
-        model=EMBEDDING_MODEL,
-        contents=texts,
-        config=types.EmbedContentConfig(task_type=task_type),
-    )
-    return [list(embedding.values) for embedding in response.embeddings]
-
-
-def retrieve_context(client, collection, query: str) -> str:
-    query_embedding = embed_texts(client, [query], "RETRIEVAL_QUERY")[0]
+def retrieve_context(embedding_model, collection, query: str) -> str:
+    query_embedding = embed_texts(embedding_model, [query])[0]
     results = collection.query(query_embeddings=[query_embedding], n_results=2)
     documents = results.get("documents", [[]])[0]
     return "\n---\n".join(documents)
@@ -122,41 +130,20 @@ def file_maintenance_ticket(
 TOOLS = {"file_maintenance_ticket": file_maintenance_ticket}
 
 
-def send_tool_response(chat, function_name: str, result: str):
-    return chat.send_message(
-        types.Content(
-            role="tool",
-            parts=[
-                types.Part.from_function_response(
-                    name=function_name,
-                    response={"output": result},
-                )
-            ],
-        )
-    )
-
-
 st.set_page_config(page_title="VITTy - VIT Chennai Assistant", page_icon="🤖")
 st.title("🤖 VITTy: Campus AI Assistant")
 st.caption("Official AI Assistant for VIT Chennai | RAG & Maintenance Agent")
 
 try:
-    client, collection = get_clients()
+    groq_client, embedding_model, collection = get_clients()
 except Exception as error:
     st.error(f"Unable to initialize VITTy: {error}")
     st.stop()
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
-if "chat_session" not in st.session_state:
-    st.session_state.chat_session = client.chats.create(
-        model=CHAT_MODEL,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
-            tools=list(TOOLS.values()),
-        ),
-    )
+if "api_messages" not in st.session_state:
+    st.session_state.api_messages = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -169,20 +156,14 @@ if user_input := st.chat_input("Ask VITTy or report a hostel issue..."):
 
     with st.chat_message("assistant"):
         try:
-            context = retrieve_context(client, collection, user_input)
+            context = retrieve_context(embedding_model, collection, user_input)
             prompt = f"[RETRIEVED CONTEXT]:\n{context}\n\n[USER MESSAGE]:\n{user_input}"
-            response = st.session_state.chat_session.send_message(prompt)
-
-            if response.function_calls:
-                for call in response.function_calls:
-                    if call.name not in TOOLS:
-                        raise ValueError(f"Gemini requested unknown tool: {call.name}")
-                    result = TOOLS[call.name](**call.args)
-                    response = send_tool_response(
-                        st.session_state.chat_session, call.name, result
-                    )
-
-            answer = response.text or "I could not generate a response."
+            messages = [
+                *st.session_state.api_messages,
+                {"role": "user", "content": prompt},
+            ]
+            answer, updated_messages = generate_answer(groq_client, messages, TOOLS)
+            st.session_state.api_messages = updated_messages
             st.markdown(answer)
             st.session_state.messages.append({"role": "assistant", "content": answer})
         except Exception as error:
